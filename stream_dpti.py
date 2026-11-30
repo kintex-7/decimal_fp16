@@ -1,55 +1,61 @@
-import ctypes
 import sys
+import struct
 
-# Load Digilent Adept Runtime DLLs
 try:
-    dmgr = ctypes.CDLL("dmgr.dll")
-    dpti = ctypes.CDLL("dpti.dll")
-except OSError:
-    print("[ERROR] Could not load Adept DLLs.")
+    import ftd2xx as ft
+except ImportError:
+    print("[ERROR] 'ftd2xx' library not found. Install it via 'pip install ftd2xx'.")
     sys.exit(1)
 
-hif = ctypes.c_void_p()
-dev_name = b"Genesys2"
-port_num = 1  # Synchronous DPTI port
-
-print("[INFO] Opening DPTI connection...")
-if not dmgr.DmgrOpen(ctypes.byref(hif), dev_name):
-    print("[ERROR] Failed to open device.")
+print("[INFO] Opening connection to external FTDI module via D2XX...")
+try:
+    # Open the first available FTDI device channel (typically Channel A)
+    d = ft.open(0)
+except Exception as e:
+    print(f"[ERROR] Could not open FTDI device: {e}")
+    print("[HINT] Make sure the FTDI D2XX drivers are installed on this PC.")
     sys.exit(1)
 
-if not dpti.DptiEnableEx(hif, port_num):
-    print("[ERROR] Failed to enable DPTI port.")
-    dmgr.DmgrClose(hif)
-    sys.exit(1)
+# Configure FTDI chip into Synchronous FIFO / DPTI mode 
+# (BitMode = 0x40 enables Synchronous FIFO mode, Mask = 0xFF sets all 8 data pins)
+d.setBitMode(0xFF, 0x40)
+d.setLatencyTimer(2)
+#d.purge(ft.FT_PURGE_RX | ft.FT_PURGE_TX)
+# 1 = Purge RX, 2 = Purge TX, 3 = Purge Both
+d.purge(3)
+d.setTimeouts(5000, 5000) # 5-second timeout
 
-# 12 Bytes Payload (Coordinates x and c)
-payload = bytearray([
-    0x00, 0x3E,  # x[0] = 1.5
-    0x00, 0x41,  # x[1] = 2.5
-    0x00, 0x38,  # x[2] = 0.5
-    0x00, 0x38,  # c[0] = 0.5
-    0x00, 0x38,  # c[1] = 0.5
-    0x00, 0x38   # c[2] = 0.5
+# 12 Bytes Payload (Coordinates x and c in little-endian FP16)
+# Gives 16'h3CF8 -> Lower 8 bits = 0xF8 (1111_1000)
+payload = bytes([
+    0x40, 0x3A,  # x[0] = 0.8125 (13/16)
+    0x00, 0x39,  # x[1] = 0.625  (5/8)
+    0x80, 0x37,  # x[2] = 0.4375 (7/16)
+    0x00, 0x00,  # c[0] = 0.0
+    0x00, 0x00,  # c[1] = 0.0
+    0x00, 0x00   # c[2] = 0.0
 ])
 
-c_out = (ctypes.c_ubyte * len(payload))(*payload)
-cb_out = ctypes.c_ulong(len(payload))
+print("[INFO] Streaming 12 coordinate bytes to FPGA...")
+try:
+    # 1. Write the 12 coordinate bytes to the FPGA via DPTI
+    d.write(payload)
+    
+    print("[INFO] Waiting for 2-byte FP16 distance result from FPGA...")
+    # 2. Read back the 2-byte distance result (Low byte then High byte)
+    response = d.read(2)
+    
+    if len(response) == 2:
+        raw_val = struct.unpack('<H', response)[0]
+        print(f"[SUCCESS] Received 3D Distance FP16 Result from FPGA: 16'h{raw_val:04x}")
+    else:
+        print("[ERROR] Incomplete read response from FPGA (Timeout or handshake stall).")
 
-# Buffer to receive the 2-byte FP16 result back from the FPGA
-c_in = (ctypes.c_ubyte * 2)()
-cb_in = ctypes.c_ulong(2)
+except Exception as e:
+    print(f"[ERROR] Transfer failed during execution: {e}")
 
-print("[INFO] Streaming coordinates to FPGA and waiting for result...")
-
-# DptiIO handles simultaneous write (12 bytes) and read (2 bytes)
-success = dpti.DptiIO(hif, c_out, cb_out, c_in, cb_in, False)
-
-if success:
-    res_hex = "".join(format(b, '02x') for b in c_in)
-    print(f"[SUCCESS] Received 3D Distance FP16 Result from FPGA: 16'h{res_hex}")
-else:
-    print("[ERROR] DptiIO transfer failed.")
-
-dpti.DptiDisable(hif)
-dmgr.DmgrClose(hif)
+finally:
+    # Clean up: Reset bitmode to normal and close device
+    d.setBitMode(0x00, 0x00)
+    d.close()
+    print("[INFO] DPTI connection closed cleanly.")
